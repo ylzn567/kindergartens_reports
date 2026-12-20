@@ -1,0 +1,10 @@
+.git
+.gitignore
+.claude
+.vscode
+node_modules
+tools
+supabase
+README.md
+CLAUDE.md
+package.json
