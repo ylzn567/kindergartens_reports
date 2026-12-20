@@ -1,15 +1,15 @@
-// סנכרון לענן (Supabase) – בלי ספריות חיצוניות, דרך ה-REST API.
+// סנכרון לשרת של האפליקציה (server/server.mjs) – בלי ספריות חיצוניות.
 // עיקרון: הכל נשמר קודם במכשיר; כשיש חיבור – שולחים את מה שממתין ומושכים שינויים.
 import * as db from './db.js';
 import * as store from './store.js';
 
-const BUCKET = 'photos';
 const PAGE = 500;
+const API = new URL('api/', document.baseURI).href; // אותו שרת שממנו נטענה האפליקציה
+const RENEW_BEFORE = 30 * 86400; // חידוש ההתחברות כשנשארו פחות מ-30 יום
 
-let cfg = null;      // { url, key }
-let session = null;  // { access_token, refresh_token, expires_at, user: { id, email } }
+let session = null; // { token, expires_at, user: { id, email } }
 
-export const status = { state: 'off', lastSync: null, error: null, pending: 0, unreachable: false };
+export const status = { state: 'logged-out', lastSync: null, error: null, pending: 0, unreachable: false, server: null };
 const subs = new Set();
 export function onStatus(fn) { subs.add(fn); fn(status); return () => subs.delete(fn); }
 function publish(patch) {
@@ -19,13 +19,10 @@ function publish(patch) {
 
 class OfflineError extends Error {}
 
-export const isConfigured = () => !!(cfg?.url && cfg?.key);
-export const isLoggedIn = () => !!session?.refresh_token;
-export const getConfig = () => ({ url: cfg?.url || '', key: cfg?.key || '' });
+export const isLoggedIn = () => !!session?.token;
 export const currentUser = () => session?.user || null;
 
 function baseState() {
-  if (!isConfigured()) return 'off';
   if (!isLoggedIn()) return 'logged-out';
   if (!navigator.onLine || status.unreachable) return 'offline';
   return status.error ? 'error' : 'ok';
@@ -33,8 +30,8 @@ function baseState() {
 export function refreshState() { publish({ state: baseState() }); }
 
 export async function init() {
-  cfg = (await db.getMeta('cloud')) || null;
   session = (await db.getMeta('session')) || null;
+  if (session && !session.token) session = null; // התחברות מגרסה ישנה (Supabase)
   status.lastSync = (await db.getMeta('lastSync')) || null;
   store.setPhotoFetcher(downloadPhoto);
   refreshState();
@@ -46,21 +43,6 @@ export async function refreshPending() {
   for (const k of db.KINDS) n += (await db.getAll(k)).filter((r) => r.dirty).length;
   publish({ pending: n });
   return n;
-}
-
-export async function configure(url, key) {
-  url = String(url || '').trim().replace(/\/+$/, '').replace(/\/rest\/v1$/, '');
-  key = String(key || '').trim();
-  if (url && !/^https:\/\/[^\s]+$/.test(url)) throw new Error('כתובת הפרויקט צריכה להתחיל ב-https://');
-  const changed = url !== cfg?.url;
-  cfg = { url, key };
-  await db.setMeta('cloud', cfg);
-  if (changed) { // פרויקט אחר – מתחילים מחדש
-    session = null;
-    await db.setMeta('session', null);
-    await db.setMeta('pullCursor', null);
-  }
-  publish({ error: null, state: baseState() });
 }
 
 // ---------- רשת ----------
@@ -75,44 +57,45 @@ async function http(url, opts) {
   }
 }
 
-function authMessage(j) {
-  const m = String(j.error_description || j.msg || j.message || j.error || '');
-  if (/invalid login credentials|invalid_grant/i.test(m)) return 'אימייל או סיסמה שגויים';
-  if (/email not confirmed/i.test(m)) return 'כתובת האימייל עוד לא אומתה (ראו הוראות ההתקנה)';
-  if (/api key/i.test(m)) return 'המפתח (API key) של הפרויקט שגוי';
-  return m || 'שגיאת התחברות';
+async function call(path, { method = 'GET', body, headers = {}, auth = true } = {}) {
+  const h = { ...headers };
+  if (auth) h.Authorization = 'Bearer ' + (await token());
+  const r = await http(API + path, { method, headers: h, body });
+  if (r.ok) return r;
+  const j = await r.json().catch(() => null);
+  if (r.status === 401 && auth) {
+    await signOut();
+    throw new Error('ההתחברות פגה או שהסיסמה שונתה – יש להתחבר מחדש בהגדרות');
+  }
+  let msg = j?.message || `שגיאת שרת ${r.status}`;
+  if (!j && r.status === 404) msg = 'השרת לא תומך בסנכרון – האם נפרסה הגרסה העדכנית?';
+  const e = new Error(msg);
+  e.status = r.status;
+  throw e;
 }
 
-async function authCall(path, body) {
-  const r = await http(`${cfg.url}/auth/v1/${path}`, {
-    method: 'POST',
-    headers: { apikey: cfg.key, 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) {
-    const e = new Error(authMessage(j));
-    e.status = r.status;
-    throw e;
-  }
-  return j;
-}
+const json = (obj) => ({ body: JSON.stringify(obj), headers: { 'Content-Type': 'application/json' } });
 
 async function setSession(j) {
-  session = {
-    access_token: j.access_token,
-    refresh_token: j.refresh_token,
-    expires_at: j.expires_at || Math.floor(Date.now() / 1000) + (j.expires_in || 3600),
-    user: { id: j.user?.id || session?.user?.id, email: j.user?.email || session?.user?.email },
-  };
+  session = { token: j.token, expires_at: j.expires_at, user: j.user };
   await db.setMeta('session', session);
 }
 
+async function token() {
+  if (!session) throw new Error('לא מחוברים לשרת');
+  if (session.expires_at - Date.now() / 1000 < RENEW_BEFORE) {
+    const r = await http(API + 'refresh', { method: 'POST', headers: { Authorization: 'Bearer ' + session.token } });
+    if (r.ok) await setSession(await r.json());
+    // אם החידוש נכשל, ממשיכים עם הטוקן הקיים; השרת יחזיר 401 אם הוא כבר לא בתוקף
+  }
+  return session.token;
+}
+
 export async function signIn(email, password) {
-  if (!isConfigured()) throw new Error('יש להגדיר קודם את כתובת הפרויקט ואת המפתח');
-  const j = await authCall('token?grant_type=password', { email: String(email).trim(), password });
+  const r = await call('login', { method: 'POST', auth: false, ...json({ email: String(email).trim(), password }) });
+  const j = await r.json();
   const prevUser = await db.getMeta('syncUser');
-  if (prevUser && prevUser !== j.user?.id) await db.setMeta('pullCursor', null);
+  if (prevUser && prevUser !== j.user?.id) await db.setMeta('serverCursor', 0);
   await db.setMeta('syncUser', j.user?.id);
   await setSession(j);
   publish({ error: null, state: baseState() });
@@ -122,46 +105,11 @@ export async function signIn(email, password) {
 export async function signOut() {
   session = null;
   await db.setMeta('session', null);
-  publish({ error: null, state: baseState() });
-}
-
-async function accessToken() {
-  if (!session) throw new Error('לא מחוברים לענן');
-  if (Date.now() / 1000 > (session.expires_at || 0) - 60) {
-    try {
-      await setSession(await authCall('token?grant_type=refresh_token', { refresh_token: session.refresh_token }));
-    } catch (e) {
-      if (e instanceof OfflineError) throw e;
-      if (e.status >= 400 && e.status < 500) {
-        await signOut();
-        throw new Error('פג תוקף ההתחברות – יש להתחבר מחדש בהגדרות');
-      }
-      throw e;
-    }
-  }
-  return session.access_token;
-}
-
-async function api(path, opts = {}) {
-  const token = await accessToken();
-  const r = await http(cfg.url + path, {
-    ...opts,
-    headers: { apikey: cfg.key, Authorization: `Bearer ${token}`, ...(opts.headers || {}) },
-  });
-  if (!r.ok) {
-    const t = await r.text().catch(() => '');
-    let msg = `שגיאת שרת ${r.status}`;
-    if (r.status === 404 && path.startsWith('/rest/')) msg = 'טבלת הנתונים לא נמצאה בענן – האם הורץ הקובץ setup.sql?';
-    else if (r.status === 401 || r.status === 403) msg = `אין הרשאה (${r.status}) – בדקו את המפתח ואת הרשאות הטבלה`;
-    const e = new Error(`${msg}${t ? ': ' + t.slice(0, 160) : ''}`);
-    e.status = r.status;
-    throw e;
-  }
-  return r;
+  publish({ error: null, server: null, state: baseState() });
 }
 
 export async function testConnection() {
-  await api('/rest/v1/records?select=id&limit=1');
+  await checkServer();
   return true;
 }
 
@@ -183,10 +131,10 @@ export function syncNow() {
 }
 
 async function doSync() {
-  if (!isConfigured() || !isLoggedIn()) { refreshState(); return; }
-  if (!navigator.onLine) { refreshState(); return; }
+  if (!isLoggedIn() || !navigator.onLine) { refreshState(); return; }
   publish({ state: 'syncing' });
   try {
+    await checkServer();
     await push();
     const changed = await pull();
     const now = new Date().toISOString();
@@ -196,10 +144,34 @@ async function doSync() {
   } catch (e) {
     console.warn('sync failed', e);
     if (e instanceof OfflineError) publish({ unreachable: true });
-    else publish({ error: e.message });
+    else if (isLoggedIn()) publish({ error: e.message });
   }
   await refreshPending();
   refreshState();
+}
+
+/** בודק את השרת. אם מאגר הנתונים בשרת התחלף (נמחק), שולחים אליו שוב את כל מה שיש במכשיר. */
+async function checkServer() {
+  const info = await (await call('info')).json();
+  publish({ server: info });
+  const known = await db.getMeta('serverStore');
+  if (known === info.store) return;
+  if (known) {
+    console.warn('server store changed – re-uploading everything');
+    await markAllDirty();
+    await db.setMeta('serverCursor', 0);
+  }
+  await db.setMeta('serverStore', info.store);
+}
+
+async function markAllDirty() {
+  for (const kind of db.KINDS) {
+    for (const r of await db.getAll(kind)) {
+      const patch = { dirty: 1 };
+      if (kind === 'photos' && !r.deleted && (await db.getBlob(r.id))) patch.uploaded = false;
+      await store.patchLocal(kind, r.id, patch);
+    }
+  }
 }
 
 function toRow(kind, r) {
@@ -208,7 +180,6 @@ function toRow(kind, r) {
 }
 
 async function push() {
-  const userId = session.user.id;
   for (const kind of db.KINDS) {
     const dirty = (await db.getAll(kind)).filter((r) => r.dirty);
     if (!dirty.length) continue;
@@ -216,38 +187,25 @@ async function push() {
     if (kind === 'photos') {
       for (const p of dirty) {
         if (p.deleted) {
-          if (p.path) {
-            await api(`/storage/v1/object/${BUCKET}/${p.path}`, { method: 'DELETE' }).catch((e) => {
-              if (e instanceof OfflineError) throw e; // תמונה שכבר לא קיימת – לא נורא
-            });
-          }
+          if (p.path) await call(`photos/${p.id}`, { method: 'DELETE' });
           continue;
         }
         if (!p.uploaded) {
           const blob = await db.getBlob(p.id);
           if (!blob) continue;
-          const path = `${userId}/${p.id}.jpg`;
-          await api(`/storage/v1/object/${BUCKET}/${path}`, {
-            method: 'POST',
-            headers: { 'Content-Type': blob.type || 'image/jpeg', 'x-upsert': 'true' },
-            body: blob,
-          });
+          await call(`photos/${p.id}`, { method: 'PUT', headers: { 'Content-Type': blob.type || 'image/jpeg' }, body: blob });
           p.uploaded = true;
-          p.path = path;
-          await store.patchLocal('photos', p.id, { uploaded: true, path });
+          p.path = p.id;
+          await store.patchLocal('photos', p.id, { uploaded: true, path: p.id });
         }
       }
     }
 
-    // תמונה שעוד לא הועלתה – לא שולחים את פרטיה עד שהקובץ עצמו בענן
+    // תמונה שעוד לא הועלתה – לא שולחים את פרטיה עד שהקובץ עצמו בשרת
     const ready = dirty.filter((r) => kind !== 'photos' || r.deleted || r.uploaded);
     for (let i = 0; i < ready.length; i += 200) {
       const chunk = ready.slice(i, i + 200);
-      await api('/rest/v1/records?on_conflict=id', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' },
-        body: JSON.stringify(chunk.map((r) => toRow(kind, r))),
-      });
+      await call('records', { method: 'POST', ...json({ rows: chunk.map((r) => toRow(kind, r)) }) });
       // מסמנים "נשלח" רק אם הרשומה לא השתנתה בזמן השליחה
       for (const r of chunk) await store.patchLocal(kind, r.id, { dirty: 0 }, r.updatedAt);
     }
@@ -256,21 +214,17 @@ async function push() {
 
 async function pull() {
   const changed = new Set();
-  let cursor = (await db.getMeta('pullCursor')) || '1970-01-01T00:00:00Z';
+  let cursor = Number(await db.getMeta('serverCursor')) || 0;
   for (;;) {
-    const r = await api(
-      `/rest/v1/records?select=id,kind,data,updated_at,deleted,server_ts` +
-      `&server_ts=gt.${encodeURIComponent(cursor)}&order=server_ts.asc&limit=${PAGE}`,
-    );
-    const rows = await r.json();
+    const { rows } = await (await call(`records?since=${cursor}&limit=${PAGE}`)).json();
     for (const row of rows) {
       if (!db.KINDS.includes(row.kind)) continue;
       const rec = { ...(row.data || {}), id: row.id, updatedAt: row.updated_at, deleted: !!row.deleted };
       if (await store.applyRemote(row.kind, rec)) changed.add(row.kind);
     }
     if (rows.length) {
-      cursor = rows[rows.length - 1].server_ts;
-      await db.setMeta('pullCursor', cursor);
+      cursor = rows[rows.length - 1].seq;
+      await db.setMeta('serverCursor', cursor);
     }
     if (rows.length < PAGE) break;
   }
@@ -278,7 +232,7 @@ async function pull() {
 }
 
 async function downloadPhoto(p) {
-  if (!isConfigured() || !isLoggedIn() || !navigator.onLine || !p.path) return null;
-  const r = await api(`/storage/v1/object/authenticated/${BUCKET}/${p.path}`);
+  if (!isLoggedIn() || !navigator.onLine || !p.path) return null;
+  const r = await call(`photos/${p.id}`);
   return r.blob();
 }

@@ -4,7 +4,7 @@
 .vscode
 node_modules
 tools
-supabase
+data
 README.md
 CLAUDE.md
 package.json

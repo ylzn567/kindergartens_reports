@@ -1,6 +1,6 @@
 // Service Worker – שומר את קבצי האפליקציה כדי שתיפתח גם בלי אינטרנט.
 // חשוב: בכל העלאה של גרסה חדשה יש להעלות את המספר כאן.
-const VERSION = 'v1.0.0';
+const VERSION = 'v1.1.0';
 const CACHE = 'gan-visits-' + VERSION;
 
 const ASSETS = [
@@ -45,7 +45,8 @@ self.addEventListener('fetch', (e) => {
   const req = e.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
-  if (url.origin !== self.location.origin) return; // בקשות לענן עוברות ישירות
+  if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith(new URL('api/', self.registration.scope).pathname)) return; // סנכרון – תמיד ישירות לשרת
   e.respondWith((async () => {
     const cache = await caches.open(CACHE);
     const hit = await cache.match(req, { ignoreSearch: true });

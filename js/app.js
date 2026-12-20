@@ -59,7 +59,6 @@ function navigate() {
 const pill = document.getElementById('sync-pill');
 function renderPill(st) {
   const map = {
-    off: ['muted', '☁ ענן לא מוגדר'],
     'logged-out': ['warn', '☁ נדרשת התחברות'],
     offline: ['warn', `⚡ אופליין${st.pending ? ` · ${st.pending} ממתינים` : ''}`],
     syncing: ['busy', '↻ מסנכרן…'],
@@ -72,7 +71,7 @@ function renderPill(st) {
   pill.title = st.lastSync ? 'סנכרון אחרון: ' + fmtDateTime(st.lastSync) : '';
 }
 pill.addEventListener('click', () => {
-  if (sync.isConfigured() && sync.isLoggedIn() && navigator.onLine) sync.syncNow();
+  if (sync.isLoggedIn() && navigator.onLine) sync.syncNow();
   else location.hash = '#/settings';
 });
 

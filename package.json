@@ -1,10 +1,10 @@
 {
   "name": "kindergartens-reports",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "ביקורי גנים – אפליקציית PWA לדוחות ביקור בגני ילדים",
   "scripts": {
-    "start": "node tools/serve.mjs"
+    "start": "node --disable-warning=ExperimentalWarning server/server.mjs"
   }
 }

@@ -15,8 +15,7 @@ const isIOS = () => /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.p
 
 function statusText(st) {
   switch (st.state) {
-    case 'off': return ['', 'הסנכרון לענן עוד לא הוגדר. הנתונים נשמרים כרגע רק במכשיר הזה.'];
-    case 'logged-out': return ['warn', 'יש להתחבר כדי שהנתונים יגובו בענן.'];
+    case 'logged-out': return ['warn', 'יש להתחבר כדי שהנתונים יגובו בענן. עד אז הם נשמרים רק במכשיר הזה.'];
     case 'offline': return ['warn', `אין חיבור לאינטרנט. ${st.pending ? st.pending + ' שינויים ממתינים ויישלחו כשהחיבור יחזור.' : ''}`];
     case 'syncing': return ['', 'מסנכרן…'];
     case 'error': return ['bad', 'שגיאה בסנכרון: ' + st.error];
@@ -35,15 +34,6 @@ export function mountSettings(root) {
       <h3>גיבוי וסנכרון לענן</h3>
       <div id="cloud-status"></div>
       <div id="cloud-login"></div>
-      <details class="cfg" id="cloud-cfg">
-        <summary>הגדרות חיבור (Supabase)</summary>
-        <p class="muted small">את הכתובת והמפתח מקבלים פעם אחת בהקמת הפרויקט בענן – ראו הוראות בקובץ README.</p>
-        <form id="cfg-form" class="form-grid one" autocomplete="off">
-          <label class="fld"><span>כתובת הפרויקט (Project URL)</span><input name="url" type="url" dir="ltr" placeholder="https://xxxx.supabase.co"></label>
-          <label class="fld"><span>מפתח ציבורי (anon / publishable key)</span><input name="key" dir="ltr" placeholder="eyJ… או sb_publishable_…"></label>
-          <div><button type="submit" class="btn">שמירת הגדרות החיבור</button></div>
-        </form>
-      </details>
     </section>
 
     <section class="card">
@@ -100,6 +90,8 @@ export function mountSettings(root) {
         ${st.lastSync ? `<div class="muted small">סנכרון אחרון: ${fmtDateTime(st.lastSync)}</div>` : ''}
         ${user && sync.isLoggedIn() ? `<div class="muted small">חשבון: <span dir="ltr">${esc(user.email || '')}</span></div>` : ''}
       </div>
+      ${st.server?.persistent === false ? `<div class="status-box bad">השרת שומר את הנתונים בלי אחסון קבוע, ולכן הם יימחקו בפריסה הבאה.
+        יש להגדיר ב-Coolify ‏Persistent Storage בנתיב <span dir="ltr">/data</span> (ראו README). הנתונים שבמכשיר הזה לא נפגעים.</div>` : ''}
       ${sync.isLoggedIn() ? `<div class="btn-row">
         <button type="button" class="btn primary" data-act="sync" ${st.state === 'syncing' ? 'disabled' : ''}>סנכרון עכשיו</button>
         <button type="button" class="btn" data-act="test">בדיקת חיבור</button>
@@ -108,14 +100,9 @@ export function mountSettings(root) {
   }
 
   function renderCloudForms() {
-    const cfg = sync.getConfig();
-    const f = $('#cfg-form');
-    f.elements.url.value = cfg.url;
-    f.elements.key.value = cfg.key;
-    $('#cloud-cfg').open = !sync.isConfigured();
-    $('#cloud-login').innerHTML = sync.isConfigured() && !sync.isLoggedIn() ? `
+    $('#cloud-login').innerHTML = !sync.isLoggedIn() ? `
       <form id="login-form" class="form-grid one" autocomplete="on">
-        <label class="fld"><span>אימייל</span><input name="email" type="email" dir="ltr" autocomplete="username" required></label>
+        <label class="fld"><span>אימייל</span><input name="email" type="email" autocapitalize="off" dir="ltr" autocomplete="username" required></label>
         <label class="fld"><span>סיסמה</span><input name="password" type="password" dir="ltr" autocomplete="current-password" required></label>
         <div><button type="submit" class="btn primary">התחברות</button></div>
       </form>` : '';
@@ -135,18 +122,6 @@ export function mountSettings(root) {
       }
     });
   }
-
-  $('#cfg-form').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const fd = new FormData(e.target);
-    try {
-      await sync.configure(fd.get('url'), fd.get('key'));
-      toast('הגדרות החיבור נשמרו');
-      renderCloudForms();
-    } catch (err) {
-      toast(err.message, { type: 'error' });
-    }
-  });
 
   // ---------- תצוגה ----------
   $('#s-overdue').value = String(state.settings.overdueMonths || 3);
@@ -215,7 +190,11 @@ export function mountSettings(root) {
 
   renderInstall();
   renderCloudForms();
-  const unsub = sync.onStatus(renderCloudStatus);
+  let wasLoggedIn = sync.isLoggedIn();
+  const unsub = sync.onStatus(() => {
+    renderCloudStatus();
+    if (wasLoggedIn !== sync.isLoggedIn()) { wasLoggedIn = sync.isLoggedIn(); renderCloudForms(); }
+  });
   renderStorage();
 
   return {

@@ -1,6 +1,6 @@
 // הגדרות השדות של האפליקציה – מקור אחד לטפסים, לתצוגה, להדפסה ולייצוא לאקסל.
 
-export const APP_VERSION = '1.0.0';
+export const APP_VERSION = '1.1.0';
 
 export const SECTIONS = {
   garden: {
